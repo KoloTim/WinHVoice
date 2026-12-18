@@ -1,10 +1,26 @@
 # Win+H Voice — Agent Handoff / Setup Guide
 
 **Audience:** another AI coding agent setting up Win+H Voice on a new Windows PC.
-**Version handed off:** 1.0.0 (2026-12-18)
+**Version handed off:** 1.0.1 (2026-12-18)
 **Reference machine:** Windows 11 x64 (build 10.0.26200), German locale, Intel i7-1265U, 32 GB RAM, no NVIDIA GPU, Python 3.14.10.
 
 This document contains everything needed to install, configure, verify, and troubleshoot the app on another PC. The bundled source is complete; no code needs to be written unless adapting to a different Windows build or a different microphone name.
+
+---
+
+## 0. Latest fix (2026-12-18, v1.0.1) — Start/Search menu opened on Win+H
+
+**Symptom:** after dictating, releasing the Windows key sometimes opened the Windows 11 Start/Search panel.
+
+**Root cause:** the hook swallowed H but passed the physical Win key-up through. Windows saw a lone Win tap and opened the menu.
+
+**Fix in `winh/hotkey.py`:**
+
+- After a Win+H hotkey, swallow the physical Win key-up instead of passing it through.
+- Inject a benign **Shift down/up**, then a matching **Win key-up**, on a persistent worker thread (never inside the low-level hook callback). Mark those synthetic events with `dwExtraInfo = 0x57484E56`; the hook ignores its own marked events. Windows sees Win+Shift rather than a lone Win tap, so Start/Search stays closed and the Win modifier is released again.
+- Added the previously missing fallback `return CallNextHookEx(...)` for all unhandled keys. The old hook returned `None` for ordinary typing, producing ignored ctypes callback `TypeError`s (visible only with `python.exe`; silent with `pythonw.exe`).
+
+**Verified:** 8/8 synthetic Win+H trials with both fast and human-timed presses, plus live app start/stop: `SearchHost.exe` never became foreground, the target window kept focus, the overlay appeared, and typing `a` afterwards worked with no stuck Win modifier. When verifying on another PC, detect the Win11 panel via **`SearchHost.exe` owning the foreground window** (or its visible `Windows.UI.Core.CoreWindow` window titled `Suche`/`Search`), not `StartMenuExperienceHost`.
 
 ---
 
@@ -266,7 +282,7 @@ Get-Content "$env:LOCALAPPDATA\WinHVoice\winh-voice.log" -Tail 15
 Expected clean startup:
 
 ```
-INFO [MainThread] winhvoice: WinHVoice 1.0.0 starting (Python 3.14.10)
+INFO [MainThread] winhvoice: WinHVoice 1.0.1 starting (Python 3.14.10)
 INFO [MainThread] winhvoice: Config: {... 'input_device': {'name': '<USB mic>', ...} ...}
 INFO [WinHVoice-hotkey] winh.hotkey: Win+H hook installed
 INFO [MainThread] winhvoice: Loading model base…
@@ -284,14 +300,17 @@ If the tray icon is not immediately visible, Windows 11 puts new tray icons in t
 
 - Win+H is reserved by Windows Voice Typing; `RegisterHotKey(MOD_WIN, VK_H)` returns **error 1409**. A low-level keyboard hook (`WH_KEYBOARD_LL`) is required.
 - Hook runs on its own thread with a `GetMessageW` loop. `SetWindowsHookExW` must receive a valid 64-bit `HMODULE` from `GetModuleHandleW(None)` (set `argtypes`/`restype`; otherwise error 126).
-- Logic (tested, "mode A"):
+- Logic (v1.0.1, tested):
   - Track `VK_LWIN` / `VK_RWIN` down/up state.
   - On H **down** while Win is held and hotkey not active: mark active, emit one `("hotkey",)` event, swallow H down.
   - Swallow H auto-repeat and H up.
-  - Allow the physical Win key-up through; when all Win keys are up clear active. **Do not swallow Win up** — leaving the OS Win modifier stuck is risky.
+  - On Win **up** while active: swallow the physical Win-up, clear active when no Win key is still held, and enqueue that VK for the release worker. **Never pass the physical Win-up through after Win+H** — that opens Start/Search (`SearchHost.exe` on Win11).
+  - Persistent `WinHVoice-winrelease` worker sleeps 6 ms after the callback, then sends `VK_LSHIFT` down/up followed by the released Win key-up. All synthetic events carry `dwExtraInfo = _INJECT_MARKER (0x57484E56)`; the hook passes marked events through and updates `_win_down` for marked Win-ups. The OS Win key state is released again, while its source is synthetic input rather than a lone Win tap.
+  - Injection stays off the hook callback thread; the callback only enqueues to a `queue.SimpleQueue`.
   - Esc: when `recording` event is set, swallow Esc down/up and emit `("cancel",)` once. When not recording, Esc passes through untouched.
-- Verified on reference Windows build with synthetic Win+H (fast batch and realistic 40 ms delays, 6 trials): exactly one hotkey event per press, **no Start menu** (no visible `StartMenuExperienceHost` window), **no Windows Voice Typing**, foreground app unchanged. If a future Windows build starts opening Start, test/detect Start via `StartMenuExperienceHost` visible windows before changing logic; do not "fix" by swallowing Win up without also synthesizing a balanced Win-up + benign key.
-- An injected-key test harness can trigger the hook because the hook does not ignore `LLKHF_INJECTED`; useful for automation.
+  - **Every path in `_hook_proc` must return an int** via `CallNextHookEx` or `1`. A fall-through returns `None` and ctypes raises `TypeError` for the callback return (silent under `pythonw.exe`, stderr spam with `python.exe`). The function currently ends with a final `return CallNextHookEx(...)` for unhandled keys.
+- Verified on reference Windows build with synthetic Win+H (fast batch and realistic human timing, 8 trials) plus the live app: exactly one hotkey event per press, **no Start/Search** (foreground process never `SearchHost.exe`), **no Windows Voice Typing**, foreground unchanged, overlay visible, typing works and Win is not stuck.
+- An injected-key test harness can trigger the hook: the hook ignores only its own marked events (`dwExtraInfo`), not `LLKHF_INJECTED`; test events with extraInfo 0 behave like physical input. Useful for automation.
 
 ### Overlay — `winh/overlay.py`
 
@@ -392,7 +411,7 @@ Create a controlled Tk window with a `Text` widget, click inside it, then drive 
 - `GetForegroundWindow()` remains the Tk window.
 - Capture the pill region with `PIL.ImageGrab.grab(bbox=...)` if visual confirmation is needed.
 
-For Start-menu/voice-typing verification, do not rely only on `GetForegroundWindow` when the user may be using the machine. Check visible windows of `StartMenuExperienceHost.exe` (no visible Start window after Win+H) and verify exactly one `hotkey` event per press in a hook unit harness.
+For Start/Search-verification on Windows 11, check that the foreground process never becomes **`SearchHost.exe`** (the visible Start/Search panel is owned by `SearchHost.exe`, window class `Windows.UI.Core.CoreWindow`, title `Suche` on German Windows / `Search` on English; `StartMenuExperienceHost.exe` is not the visible panel). Test both a fast synthetic batch and realistic timed presses (e.g. Win down, 50 ms, H down, 40 ms, H up, 40 ms, Win up). After release, wait ~0.6 s, assert no focus change, then type `a` into the Tk widget and assert it receives `a` (proves the Win modifier was released and the hook fallback for unrelated keys works). A direct `HotkeyListener` + Tk harness is faster and avoids user activity; verify exactly one `hotkey` event per press on the queue.
 
 ### 6.5 Paste + clipboard restore
 
@@ -445,6 +464,8 @@ Open the tray overflow (`^`), right-click the blue microphone icon. Confirm subm
 ## 7. Known limitations / gotchas
 
 - **Tray overflow:** Windows 11 hides new tray icons in `^` by default. This is cosmetic; mention it to the user.
+- **Win-up after Win+H:** passing the physical Win-up through opens Windows 11 Start/Search (`SearchHost.exe`). Keep the swallow + synthetic Shift/Win-up release logic in `winh/hotkey.py`.
+- **Hook return value:** every `_hook_proc` path must return an integer. Do not remove the final `CallNextHookEx` fallback.
 - **Elevated apps:** Windows UIPI blocks synthetic Ctrl+V from a non-elevated process. The transcript is left on the clipboard. Run the app elevated only if the user needs direct paste into admin apps.
 - **Clipboard overwrite:** only plain-text clipboard content is restored. Copying an image/files/rich text and then dictating leaves the transcript on the clipboard.
 - **Focus changes:** by design, the transcript is copied rather than pasted into a different window.
@@ -452,7 +473,7 @@ Open the tray overflow (`^`), right-click the blue microphone icon. Confirm subm
 - **Microphone name localization:** `Mikrofon (USB Microphone)` is German Windows. Detect the correct name on the new PC and update `config.json` and `DEFAULT_INPUT_DEVICE` in `winh/config.py`.
 - **Missing USB mic at boot:** if the saved device is absent, recording falls back to the WASAPI system default. Selecting "System default" in the tray saves `input_device: null` intentionally.
 - **`av` 19 + `transcribe(path)`:** file-path decoding is broken in this combination; always pass 16 kHz numpy audio. This does not affect the running app.
-- **User activity during automated tests:** long waits make it easy for the user to click another window; that triggers the clipboard fallback. Keep test harnesses short and use a dedicated Tk target window.
+- **User activity during automated tests:** long waits make it easy for the user to click another window; that triggers the clipboard fallback, and can also look like a Start/Search failure if the test only checks "foreground changed". Detect `SearchHost.exe` specifically. Keep test harnesses short and use a dedicated Tk target window.
 - **Tray/overlay focus classes:** if changing the tray library or overlay class name, keep `_SHELL_CLASSES`, `WinHVoiceOverlayWindow`, and the `SystemTrayIcon` suffix filter in `app.py` consistent, or tray "Dictate" target tracking can save the wrong `last_focus`.
 - **Only one instance:** mutex `Local\WinHVoice_Singleton`. Second launch exits silently.
 - **`pystray` icon updates:** `icon.icon`, `icon.title`, `update_menu` are called from the main thread; do not call from worker threads.
