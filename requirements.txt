@@ -10,3 +10,7 @@ numpy==2.5.5
 pillow==13.0.0
 pystray==0.19.5
 pywin32==312
+
+# CUDA 12 runtime DLLs for GPU inference with CTranslate2 on Windows
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.29.0.40

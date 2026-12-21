@@ -1,12 +1,16 @@
-"""Configuration, paths, and Windows auto-start helpers."""
+"""Configuration, paths, and platform auto-start helpers."""
 
 from __future__ import annotations
 
 import json
 import os
 import sys
-import winreg
 from pathlib import Path
+
+from .platform import IS_LINUX, IS_WINDOWS
+
+if IS_WINDOWS:
+    import winreg
 
 APP_NAME = "WinHVoice"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -14,7 +18,11 @@ RUN_VALUE = "WinHVoice"
 
 PROGRAM_DIR = Path(__file__).resolve().parent.parent
 APP_SCRIPT = PROGRAM_DIR / "app.py"
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+if IS_LINUX:
+    _data_base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    DATA_DIR = Path(_data_base) / APP_NAME
+else:
+    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
 CONFIG_PATH = DATA_DIR / "config.json"
 MODEL_DIR = DATA_DIR / "models"
 LOG_PATH = DATA_DIR / "winh-voice.log"
@@ -24,15 +32,38 @@ LOG_PATH = DATA_DIR / "winh-voice.log"
 DEFAULT_INPUT_DEVICE = None
 
 DEFAULT_CONFIG = {
-    "model": "base",
+    # "auto" = pick the best model for this machine (CUDA -> large-v3,
+    # CPU-only -> small/base).  A concrete name pins that model.
+    "model": "auto",
+    "device": "auto",
     "language": "auto",
     "input_device": DEFAULT_INPUT_DEVICE,
     "beam_size": 5,
     "append_space": True,
 }
 
-AVAILABLE_MODELS = ("base", "small")
+AVAILABLE_MODELS = ("auto", "base", "small", "large-v3-turbo", "large-v3")
+DEVICES = ("auto", "cuda", "cpu")
 LANGUAGES = ("auto", "en", "de")
+
+# Shown in the tray/settings menu next to the "auto" choice.
+MODEL_LABELS = {
+    "auto": "Auto (best for this PC)",
+    "base": "Fast · base",
+    "small": "Balanced · small",
+    "large-v3-turbo": "Faster · large-v3-turbo",
+    "large-v3": "Most accurate · large-v3",
+}
+DEVICE_LABELS = {
+    "auto": "Auto (GPU if available)",
+    "cuda": "GPU (CUDA)",
+    "cpu": "CPU only",
+}
+LANGUAGE_LABELS = {
+    "auto": "Auto-detect",
+    "en": "English",
+    "de": "Deutsch",
+}
 
 
 def load_config() -> dict:
@@ -49,6 +80,8 @@ def load_config() -> dict:
             pass
     if cfg.get("model") not in AVAILABLE_MODELS:
         cfg["model"] = DEFAULT_CONFIG["model"]
+    if cfg.get("device") not in DEVICES:
+        cfg["device"] = DEFAULT_CONFIG["device"]
     if cfg.get("language") not in LANGUAGES:
         cfg["language"] = DEFAULT_CONFIG["language"]
     if cfg.get("input_device") is not None and not isinstance(cfg["input_device"], dict):
@@ -83,6 +116,9 @@ def autostart_command() -> str:
 
 
 def is_autostart_enabled() -> bool:
+    if IS_LINUX:
+        from . import linuxutil
+        return linuxutil.is_autostart_enabled()
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ) as key:
             value, _ = winreg.QueryValueEx(key, RUN_VALUE)
@@ -92,6 +128,10 @@ def is_autostart_enabled() -> bool:
 
 
 def set_autostart(enabled: bool) -> None:
+    if IS_LINUX:
+        from . import linuxutil
+        linuxutil.set_autostart(enabled)
+        return
     with winreg.OpenKey(
         winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
     ) as key:

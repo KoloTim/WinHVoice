@@ -10,13 +10,11 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import argparse
-import ctypes
 import logging
 import queue
 import sys
 import time
 import tkinter as tk
-from ctypes import wintypes as w
 from logging.handlers import RotatingFileHandler
 
 from winh import __version__
@@ -28,16 +26,34 @@ from winh.config import (
     save_config,
     set_autostart,
 )
-from winh.hotkey import HotkeyListener
-from winh.overlay import Overlay
-from winh.paste import deliver_text, restore_clipboard
-from winh.tray import Tray
+from winh.platform import IS_LINUX
+from winh.settings_window import SettingsWindow
 from winh.transcriber import Transcriber
-from winh.win32util import (
-    enable_dpi_awareness,
-    get_class_name,
-    get_foreground_window,
-)
+
+if IS_LINUX:
+    from winh.hotkey_linux import HotkeyListener
+    from winh.linuxutil import (
+        enable_dpi_awareness,
+        get_class_name,
+        get_foreground_window,
+        open_data_folder,
+    )
+    from winh.overlay_linux import Overlay
+    from winh.paste_linux import deliver_text, restore_clipboard
+    from winh.tray_linux import Tray
+else:
+    import ctypes
+    from ctypes import wintypes as w
+
+    from winh.hotkey import HotkeyListener
+    from winh.overlay import Overlay
+    from winh.paste import deliver_text, restore_clipboard
+    from winh.tray import Tray
+    from winh.win32util import (
+        enable_dpi_awareness,
+        get_class_name,
+        get_foreground_window,
+    )
 
 log = logging.getLogger("winhvoice")
 
@@ -75,6 +91,18 @@ def setup_logging(debug: bool = False) -> None:
 
 
 def _acquire_single_instance():
+    if IS_LINUX:
+        import fcntl
+
+        lock_path = DATA_DIR / "winhvoice.lock"
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return None
+        return handle
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [w.LPVOID, w.BOOL, w.LPCWSTR]
     kernel32.CreateMutexW.restype = w.HANDLE
@@ -130,6 +158,9 @@ class Controller:
         self.notice_deadline = 0.0
         self.model_ready = False
         self.model_failed = False
+        self.resolved_model = ""
+        self.resolved_device = ""
+        self.settings = None
         self._last_fg_checked = 0
 
     def start(self) -> None:
@@ -146,14 +177,18 @@ class Controller:
         if _is_normal_foreground(hwnd):
             self.last_focus = hwnd
 
+    def _display_model(self) -> str:
+        return self.resolved_model or self.transcriber.resolve(self.config["model"])
+
     def _set_tray_idle(self) -> None:
-        model = self.config["model"]
+        model = self._display_model()
+        dev = self.resolved_device or self.config.get("device", "auto")
         if self.model_failed:
             self.tray.set_state("error", "model failed — see log")
         elif not self.model_ready:
             self.tray.set_state("busy", f"loading {model}…")
         else:
-            self.tray.set_state("idle", f"ready · {model} · {self.config['language']}")
+            self.tray.set_state("idle", f"ready · {model} ({dev}) · {self.config['language']}")
 
     def _persist(self) -> None:
         try:
@@ -161,6 +196,46 @@ class Controller:
         except OSError:
             log.exception("Could not save configuration")
         self.tray.update_config(self.config)
+
+    # --- methods used by the settings window ------------------------------
+    def _open_settings(self) -> None:
+        if self.settings is None:
+            self.settings = SettingsWindow(self)
+        self.settings.open()
+
+    def apply_settings(self) -> None:
+        """Called by the settings window after changing config values."""
+        self._persist()
+        self.transcriber.set_device(self.config.get("device", "auto"))
+        self.transcriber.set_model(self.config["model"])
+        self.model_ready = False
+        self.model_failed = False
+        log.info("Settings applied: %s", self.config)
+        self._set_tray_idle()
+
+    def set_autostart(self, enabled: bool) -> None:
+        try:
+            set_autostart(bool(enabled))
+            log.info("Auto-start set to %s", enabled)
+            self.tray.update_config(self.config)
+        except OSError as exc:
+            log.exception("Could not change auto-start")
+
+    def reload_model(self) -> None:
+        log.info("Reloading model %s", self.config["model"])
+        self.model_ready = False
+        self.model_failed = False
+        self.transcriber.set_model(self.config["model"])
+        self._set_tray_idle()
+
+    def open_data_folder(self) -> None:
+        try:
+            if IS_LINUX:
+                open_data_folder(DATA_DIR)
+            else:
+                os.startfile(str(DATA_DIR))
+        except OSError:
+            log.exception("Could not open data folder")
 
     def _show_notice(
         self,
@@ -209,6 +284,24 @@ class Controller:
                     break
                 self._handle_event(event)
 
+            if self.settings is not None:
+                try:
+                    self.settings.tick()
+                except Exception:
+                    pass
+            if not IS_LINUX:
+                req = DATA_DIR / "open_settings.request"
+                if req.exists():
+                    try:
+                        req.unlink()
+                    except OSError:
+                        pass
+                    self._open_settings()
+            if IS_LINUX:
+                try:
+                    self.overlay.pump()
+                except Exception:
+                    log.exception("overlay pump failed")
             now = time.monotonic()
             if self.state == "recording":
                 elapsed = now - self.record_started
@@ -259,6 +352,19 @@ class Controller:
                 log.info("Model set to %s", name)
                 self.transcriber.set_model(name)
                 self._set_tray_idle()
+        elif kind == "set_device":
+            dev = event[1]
+            if dev != self.config.get("device"):
+                self.config["device"] = dev
+                self.model_ready = False
+                self.model_failed = False
+                self._persist()
+                log.info("Device set to %s", dev)
+                self.transcriber.set_device(dev)
+                self.transcriber.set_model(self.config["model"])  # reload on new device
+                self._set_tray_idle()
+        elif kind == "reload_model":
+            self.reload_model()
         elif kind == "set_autostart":
             enabled = bool(event[1])
             try:
@@ -276,22 +382,31 @@ class Controller:
                 )
         elif kind == "open_data":
             try:
-                os.startfile(str(DATA_DIR))
+                if IS_LINUX:
+                    open_data_folder(DATA_DIR)
+                else:
+                    os.startfile(str(DATA_DIR))
             except OSError:
                 log.exception("Could not open data folder")
         elif kind == "model_loading":
             name = event[1]
-            log.info("Loading model %s…", name)
+            real = event[2] if len(event) > 2 else name
+            log.info("Loading model %s (%s)…", name, real)
             if name == self.config["model"]:
                 self.model_ready = False
                 self.model_failed = False
+                self.resolved_model = real
                 self._set_tray_idle()
         elif kind == "model_loaded":
             name, elapsed = event[1], event[2]
-            log.info("Model %s ready (%.2fs)", name, elapsed)
+            real = event[3] if len(event) > 3 else name
+            dev = event[4] if len(event) > 4 else ""
+            log.info("Model %s ready (%.2fs) on %s", real, elapsed, dev or "?")
             if name == self.config["model"]:
                 self.model_ready = True
                 self.model_failed = False
+                self.resolved_model = real
+                self.resolved_device = dev or self.resolved_device
                 if self.state == "idle":
                     self._set_tray_idle()
         elif kind == "model_error":
@@ -313,6 +428,8 @@ class Controller:
             self._on_transcription_done(event[1], event[2])
         elif kind == "transcription_error":
             self._on_transcription_error(event[1], event[2])
+        elif kind == "open_settings":
+            self._open_settings()
         elif kind == "quit":
             self.shutdown()
         else:
@@ -412,10 +529,16 @@ class Controller:
         word_label = f"{words} word" + ("" if words == 1 else "s")
         if delivery.status == "pasted":
             if delivery.snapshot is not None:
-                self.root.after(
-                    750,
-                    lambda d=delivery: restore_clipboard(d.snapshot, d.sequence, d.placed_text),
-                )
+                if IS_LINUX:
+                    self.root.after(
+                        750,
+                        lambda d=delivery: restore_clipboard(d.snapshot, d.placed_text),
+                    )
+                else:
+                    self.root.after(
+                        750,
+                        lambda d=delivery: restore_clipboard(d.snapshot, d.sequence, d.placed_text),
+                    )
             self._show_notice("success", "Inserted", detail=word_label, duration=0.95)
         elif delivery.status == "typed":
             self._show_notice("success", "Inserted", detail=word_label, duration=0.95)
@@ -483,6 +606,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local Win+H voice dictation")
     parser.add_argument("--debug", action="store_true", help="log to stderr as well as file")
     parser.add_argument("--autostart", action="store_true", help="accepted for the Run key")
+    parser.add_argument("--settings", action="store_true", help="open the settings window at start")
     args = parser.parse_args(argv)
 
     setup_logging(debug=args.debug)
@@ -491,6 +615,16 @@ def main(argv: list[str] | None = None) -> int:
     mutex = _acquire_single_instance()
     if mutex is None:
         log.info("Another WinHVoice instance is already running; exiting")
+        if args.settings:
+            # Ask the running instance to open its settings window.
+            try:
+                if IS_LINUX:
+                    from winh.linux import send_trigger
+                    send_trigger("settings")
+                else:
+                    (DATA_DIR / "open_settings.request").write_text("1", encoding="utf-8")
+            except Exception:
+                log.exception("Could not signal running instance")
         return 0
 
     log.info("WinHVoice %s starting (Python %s)", __version__, sys.version.split()[0])
@@ -515,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         overlay = Overlay()
         recorder = Recorder()
-        transcriber = Transcriber(events, config["model"])
+        transcriber = Transcriber(events, config["model"], config.get("device", "auto"))
         hotkey = HotkeyListener(events)
         tray = Tray(config, events)
         controller = Controller(
@@ -534,6 +668,8 @@ def main(argv: list[str] | None = None) -> int:
                 tray_state="error",
             )
         controller.start()
+        if args.settings:
+            controller._open_settings()
         root.mainloop()
     except Exception:
         log.exception("Fatal error")
@@ -558,8 +694,14 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
         if mutex:
-            kernel32 = ctypes.WinDLL("kernel32")
-            kernel32.CloseHandle(mutex)
+            if IS_LINUX:
+                try:
+                    mutex.close()
+                except Exception:
+                    pass
+            else:
+                kernel32 = ctypes.WinDLL("kernel32")
+                kernel32.CloseHandle(mutex)
     return exit_code
 
 

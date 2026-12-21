@@ -1,7 +1,13 @@
 # Win+H Voice — Agent Handoff / Setup Guide
 
+> **v1.2.0 (2026-12-21):** adds CUDA/large-v3 support, an auto model/device picker
+> (`model: "auto"` → `large-v3` on CUDA, `small`/`base` on CPU), a `Device` menu, a
+> **Settings window** (tray → Settings… or `app.py --settings`), and the Linux/GNOME
+> port (`winh/*_linux.py`, `deploy-linux/`). Details in README.md. The rest of this
+> document describes the v1.0.x Windows setup and remains valid for install/verify.
+
 **Audience:** another AI coding agent setting up Win+H Voice on a new Windows PC.
-**Version handed off:** 1.0.1 (2026-12-18)
+**Version handed off:** 1.2.0 (2026-12-21)
 **Reference machine:** Windows 11 x64 (build 10.0.26200), German locale, Intel i7-1265U, 32 GB RAM, no NVIDIA GPU, Python 3.14.10.
 
 This document contains everything needed to install, configure, verify, and troubleshoot the app on another PC. The bundled source is complete; no code needs to be written unless adapting to a different Windows build or a different microphone name.

@@ -151,8 +151,29 @@ class Tray:
             return lambda icon, item: self._send("set_model", name)
 
         model_items = [
-            pystray.MenuItem("Fast · base", model_action("base"), checked=model_check("base"), radio=True),
-            pystray.MenuItem("Accurate · small", model_action("small"), checked=model_check("small"), radio=True),
+            pystray.MenuItem(
+                cfgmod.MODEL_LABELS.get(name, name),
+                model_action(name),
+                checked=model_check(name),
+                radio=True,
+            )
+            for name in cfgmod.AVAILABLE_MODELS
+        ]
+
+        def device_check(name: str):
+            return lambda item: self._config.get("device", "auto") == name
+
+        def device_action(name: str):
+            return lambda icon, item: self._send("set_device", name)
+
+        device_items = [
+            pystray.MenuItem(
+                cfgmod.DEVICE_LABELS.get(name, name),
+                device_action(name),
+                checked=device_check(name),
+                radio=True,
+            )
+            for name in cfgmod.DEVICES
         ]
 
         def autostart_checked(item) -> bool:
@@ -167,7 +188,9 @@ class Tray:
             pystray.MenuItem("Microphone", pystray.Menu(*mic_items)),
             pystray.MenuItem("Language", pystray.Menu(*language_items)),
             pystray.MenuItem("Model", pystray.Menu(*model_items)),
+            pystray.MenuItem("Device", pystray.Menu(*device_items)),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Settings…", lambda icon, item: self._send("open_settings")),
             pystray.MenuItem("Start with Windows", autostart_action, checked=autostart_checked),
             pystray.MenuItem("Open data folder", lambda icon, item: self._send("open_data")),
             pystray.Menu.SEPARATOR,

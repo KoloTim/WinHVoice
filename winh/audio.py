@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import threading
 from collections import deque
 
@@ -17,7 +18,11 @@ TARGET_SR = 16000
 
 def _hostapi_index() -> int:
     apis = sd.query_hostapis()
-    for wanted in ("WASAPI", "MME"):
+    if sys.platform.startswith("linux"):
+        preferred = ("PulseAudio", "PipeWire", "ALSA", "JACK")
+    else:
+        preferred = ("WASAPI", "MME")
+    for wanted in preferred:
         for idx, api in enumerate(apis):
             if wanted in api["name"] and api.get("default_input_device", -1) >= 0:
                 return idx
